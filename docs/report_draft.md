@@ -19,7 +19,6 @@ Four immediate questions emerged from this first pass that shaped the rest of th
 
 4. **Distribution shift check needed:** `market_index` averages 1.08 in Jan–Oct versus 0.93 in Nov–Dec, and `quote_signal` has noticeably lower variance in validation (std 0.22 vs. 0.29 in training)—flagging both features for deeper inspection next.
 
-**Figure 1**
 ![alt text](../figures/01_initial_rate_distributions.png)
 
 
@@ -36,7 +35,6 @@ Digging into the anomalies flagged during initial exploration uncovered four dis
 
 Additional sanity checks confirmed that all 72 unique cities map to consistent `(lat, lon)` coordinates with zero conflicts and that `distance` has no invalid values (short routes are floored at 70.0 miles).
 
-**Figure 2**
 ![alt text](../figures/02_quote_signal_trap.png)
 
 
@@ -66,3 +64,39 @@ To mirror Spotter's exact Nov–Dec test conditions, I evaluate every model and 
 2. **Spatial-Temporal Unseen-City Stress Test:** Within the same Jan–Aug → Sep–Oct split, hold out **8 cities** from training (`28,019` train loads across 56 cities) and track metrics separately on **seen-city Sep–Oct loads (6,902)** vs. **unseen-city Sep–Oct loads (2,477)** to verify geographic generalization.
 3. **3-Fold Expanding-Window Temporal CV:** Three sequential 2-month forward folds (**May–Jun**, **Jul–Aug**, **Sep–Oct**) to confirm that improvements hold consistently across seasons rather than overfitting one holdout window.
 
+
+## 4. Iterative Feature Engineering, Model Selection & Residual Diagnostics
+
+### 4.1 Step-by-Step Ablation Study (Primary Temporal Holdout: Jan–Aug → Sep–Oct)
+Rather than jumping straight to a single black-box model, I iterated one modeling decision at a time and tracked out-of-time performance on `posted_rate` ($):
+
+| Stage / Model | MAE ($) | RMSE ($) | MAPE (%) | What Changed & Why |
+| :--- | ---: | ---: | ---: | :--- |
+| 1. Baseline LightGBM (raw `$` target) | $59.35 | $86.10 | 2.524% | Raw features predicting dollar rate directly |
+| 2. LightGBM + `log(RPM)` target | $58.01 | $84.57 | 2.411% | Predicting `log(posted_rate / distance)` puts short & long hauls on a consistent percentage scale |
+| 3. LightGBM + Engineered Features | $42.04 | $60.43 | 1.786% | Added `log_distance`, `100/distance`, geographic corridor features, `days_since_start`, and `quarter_end_ramp` (−$15.97 MAE) |
+| 4. Structural Ridge + Splines | $35.61 | $51.28 | 1.533% | Cubic splines (`distance`, `weight`, `market_index`), 2D `(lat, lon)` polynomial surface, regularized city effects, and linear time extrapolation (−$6.43 MAE vs. pure trees) |
+| **5. Hybrid (Ridge + Residual LGBM)** | **$35.34** | **$51.09** | **1.504%** | Shallow regularized LightGBM learns non-linear load leftovers (`days_since_start` excluded so trees never disrupt Ridge's time extrapolation) |
+
+Overall, iterative engineering reduced forward-in-time MAE by **40.5%** (`$59.35 → $35.34`).
+
+### 4.2 Unseen-City & 3-Fold Expanding-Window CV Verification
+To confirm the Hybrid architecture generalizes both geographically and across seasons, I stress-tested the top three contenders on the 8 held-out cities and all three expanding-window folds:
+
+| Model | Seen-City MAE ($) | Unseen-City MAE ($) | Fold 1 (May–Jun) | Fold 2 (Jul–Aug) | Fold 3 (Sep–Oct) | Mean 3-Fold CV MAE ($) | Mean CV MAPE (%) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Engineered LightGBM | $41.66 | $45.89 | $49.71 | $46.89 | $42.04 | $46.21 | 1.956% |
+| Structural Ridge + Splines | $35.69 | $40.06 | $36.08 | $37.55 | $35.61 | $36.41 | 1.534% |
+| **Hybrid (Ridge + Residual LGBM)** | **$35.34** | **$40.01** | **$35.14** | **$36.69** | **$35.34** | **$35.72** | **1.509%** |
+
+The **Hybrid model** ranked first on every single test—cutting unseen-city error by **$5.88/load** over pure LightGBM and winning all three expanding-window folds.
+
+*(Insert Figure: `figures/05_model_comparison_sep_oct.png`)*
+
+### 4.3 Error Diagnostics & October 3 Regime Shift Discovery
+Inspecting the daily Sep–Oct tracking curve (Figure 5) and plotting daily residuals across all 10 months (Figure 6) revealed a final subtle finding:
+* Throughout **September**, Hybrid tracked actual daily rates with **0.00% average bias** (`$2.2007` actual vs. `$2.1997` predicted), accurately capturing both the Q3 end-of-month ramp and the Oct 1 reset.
+* Beginning **October 3**, actual rates stepped up uniformly by **~+1.2%** across all three equipment types (`Dry Van`, `Flatbed`, `Reefer`), distances, and weights, and remained elevated through October 31.
+* Retraining on full Jan–Oct without modeling this break still left a **+0.63% under-prediction** on Oct 3–31 and distorted the annual drift slope. Adding a clean structural-break indicator (`post_oct3_regime = date >= 2025-10-03`) leaves Jan–Aug validation completely untouched while allowing the final Jan–Oct model to transition seamlessly into Nov–Dec.
+
+![alt text](../figures/06_october_regime_shift.png)
