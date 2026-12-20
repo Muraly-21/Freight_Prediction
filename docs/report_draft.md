@@ -1,4 +1,9 @@
-# Freight Rate Prediction — Technical Report
+# Spotter AI Freight Spot-Rate Prediction — Technical Report
+
+## Executive Summary
+This report details an end-to-end modeling pipeline forecasting truckload spot rates (`posted_rate`) for 12,000 out-of-time loads across November–December 2025, including 8 geographic markets unseen during training. Exploratory and residual diagnostics uncovered four key traps and pricing mechanisms: (1) `quote_signal` flips sign across months and collapses to noise in validation, so it must be dropped; (2) negative weights are sign-flipped glitches (`abs(weight)`) and missing `market_index` values are best recovered via same-day means; (3) rates follow a smooth US `(lat, lon)` surface, steady upward annual drift, and a repeating ~+4% quarter-end surge (Mar/Jun/Sep → Dec); and (4) a sustained +1.2% market step-up begins on October 3 across all equipment types.
+
+Evaluated on a leak-free forward temporal holdout (Jan–Aug → Sep–Oct), an 8-city unseen-market stress test, and 3-fold expanding-window CV, iterative engineering cut forward MAE by **40.5%**—from **$59.35** (raw LightGBM baseline) to **$35.34 (1.504% MAPE)** using a **Hybrid Structural Ridge + Residual LightGBM** architecture. All 12,000 validation predictions and 31 December lane predictions passed Spotter's official `score.py` verifier cleanly.
 
 ## 1. Initial Data Exploration & First Observations
 
@@ -100,3 +105,24 @@ Inspecting the daily Sep–Oct tracking curve (Figure 5) and plotting daily resi
 * Retraining on full Jan–Oct without modeling this break still left a **+0.63% under-prediction** on Oct 3–31 and distorted the annual drift slope. Adding a clean structural-break indicator (`post_oct3_regime = date >= 2025-10-03`) leaves Jan–Aug validation completely untouched while allowing the final Jan–Oct model to transition seamlessly into Nov–Dec.
 
 ![alt text](../figures/06_october_regime_shift.png)
+
+
+## 5. Final Predictions, December Behavior & Next Steps
+
+### 5.1 Final Model Training & Official `score.py` Verification
+With the Hybrid architecture locked in, the final model was retrained on 100% of cleaned Jan–Oct 2025 data (`47,325` loads across all 64 training cities) using `train_and_predict.py`, generating `validation_predictions.csv` (12,000 loads) and `december_chart_predictions.csv` (31 fixed December days). Both files passed `score.py` with zero errors.
+
+### 5.2 Out-of-Sample Sanity Diagnostics (Nov–Dec 2025)
+* **Realistic distribution:** Predicted rates span **$196.76 to $7,160.91** (median **$2,088.22**, mean **$2,412.72**), corresponding to **$1.71–$3.76/mi** (mean **$2.24/mi**), with zero NaNs, negatives, or runaway outliers.
+* **Seamless Oct → Nov transition & Q4 surge:** November averages **$2.207/mi** (`$2,382.68`), matching October's actual level (`~$2.21/mi`) cleanly thanks to `post_oct3_regime`, before December climbs to **$2.268/mi** (`$2,441.16`) during the Q4 end-of-quarter surge.
+* **Strong unseen-city stability:** The 1,447 validation loads touching the 8 brand-new cities average **$2.251/mi** (`$2,440.33`), closely aligned with seen-city loads at **$2.237/mi** (`$2,408.93`).
+
+### 5.3 Fixed December Lane Trajectory (`candidate_december.png`)
+On Spotter's fixed test lane (*Lexington → Fort Wayne, 360 mi, Dry Van, 32,000 lb*), predicted rates climb **+4.95%** across December—from **$838.20** on Dec 1 to **$879.68** on Dec 31—capturing both the recurring Q4 quarter-end ramp and realistic weekly mid-week peaks vs. weekend troughs driven by cyclical day-of-week effects and December's daily `market_index`.
+
+![alt text](../scorer_results/candidate_december.png)
+
+### 5.4 Limitations & Production Next Steps
+* **Macro regime monitoring:** Structural breaks like the October 3 (+1.2%) step-up cannot be anticipated before they occur; in production, a rolling 7-day residual monitor should trigger automated recalibration or exponentially weighted recent-window refits.
+* **Holiday & external signals:** Incorporating explicit US federal holiday calendars (Thanksgiving, Christmas week), regional diesel fuel indices, and load-to-truck ratio feeds would further tighten Q4 forecast intervals.
+* **Prediction intervals:** Wrapping the Hybrid point forecast with conformalized quantile residuals would provide dispatchers with calibrated dollar confidence bands per quote.
